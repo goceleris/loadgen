@@ -222,6 +222,12 @@ type Config struct {
 	// request). When set, Mode is mutually exclusive with HTTP2/Mix/H2CUpgrade.
 	Mode string
 
+	// MessageSize is the payload size in bytes of the frames the ws-echo and
+	// ws-large-echo modes send. 0 (the default) keeps each mode's own payload:
+	// 7 bytes for ws-echo, 64 KiB for ws-large-echo. A positive value is only
+	// valid with those two modes and at most wsMaxMessageSize.
+	MessageSize int
+
 	// scheme is set internally by New() from the parsed URL.
 	// Defaults to "http" when empty (e.g., in tests calling newH1Client/newH2Client directly).
 	scheme string
@@ -274,6 +280,17 @@ func (c Config) Validate() error {
 		}
 		if c.HTTP2 || c.Mix != nil || c.H2CUpgrade {
 			return errors.New("loadgen: Mode is mutually exclusive with HTTP2, Mix, and H2CUpgrade")
+		}
+	}
+	if c.MessageSize < 0 {
+		return errors.New("loadgen: MessageSize must be non-negative")
+	}
+	if c.MessageSize > 0 {
+		if c.Mode != wsModeEcho && c.Mode != wsModeLargeEcho {
+			return fmt.Errorf("loadgen: MessageSize applies only to the %s and %s modes", wsModeEcho, wsModeLargeEcho)
+		}
+		if c.MessageSize > wsMaxMessageSize {
+			return fmt.Errorf("loadgen: MessageSize %d exceeds the %d byte limit", c.MessageSize, wsMaxMessageSize)
 		}
 	}
 	if c.Mix != nil {

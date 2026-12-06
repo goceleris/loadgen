@@ -32,6 +32,9 @@ const (
 
 const wsLargePayloadSize = 64 * 1024
 
+// wsMaxMessageSize caps Config.MessageSize (a typo guard, not a protocol limit).
+const wsMaxMessageSize = 16 << 20
+
 var errWSClosed = errors.New("loadgen: websocket connection closed by peer")
 
 // wsClient drives WebSocket load. One connection (one upgrade) is kept open per
@@ -63,6 +66,15 @@ type wsClient struct {
 	backoffs map[int]*connectBackoff // per-worker reconnect pacing
 }
 
+// wsPayload returns n bytes of the repeating a..z pattern ws-large-echo has always sent.
+func wsPayload(n int) []byte {
+	payload := make([]byte, n)
+	for i := range payload {
+		payload[i] = byte('a' + i%26)
+	}
+	return payload
+}
+
 func newWSClient(host, port, path string, cfg Config) (Client, error) {
 	srvMode := cfg.Mode // server selector values are identical to Config.Mode
 	switch cfg.Mode {
@@ -81,10 +93,10 @@ func newWSClient(host, port, path string, cfg Config) (Client, error) {
 	case wsModeEcho:
 		payload = []byte("payload")
 	case wsModeLargeEcho:
-		payload = make([]byte, wsLargePayloadSize)
-		for i := range payload {
-			payload[i] = byte('a' + i%26)
-		}
+		payload = wsPayload(wsLargePayloadSize)
+	}
+	if cfg.MessageSize > 0 && (cfg.Mode == wsModeEcho || cfg.Mode == wsModeLargeEcho) {
+		payload = wsPayload(cfg.MessageSize)
 	}
 
 	closeCtx, closeStop := context.WithCancel(context.Background())

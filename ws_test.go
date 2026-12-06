@@ -160,6 +160,67 @@ func TestWSLargeEcho(t *testing.T) {
 	}
 }
 
+// TestWSMessageSize: Config.MessageSize sets the echoed payload size in both echo modes; 0 keeps each
+// mode's own payload (7 bytes, 64 KiB). The sizes include both sides of the 4096 byte read boundary of
+// the server engines (4087 and 4088 payload bytes) and the 16-bit and 64-bit length encodings.
+func TestWSMessageSize(t *testing.T) {
+	srv := wsTestServer(t)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{wsModeEcho, wsModeLargeEcho} {
+		for _, size := range []int{1, 125, 126, 1024, 4087, 4088, 16384, 65535, 65536, 1 << 20} {
+			cfg := Config{URL: srv.URL + "/ws", Mode: mode, MessageSize: size, scheme: u.Scheme}
+			c, err := newWSClient(u.Hostname(), u.Port(), "/ws", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := c.DoRequest(context.Background(), 0)
+			c.Close()
+			if err != nil {
+				t.Fatalf("%s size %d: %v", mode, size, err)
+			}
+			if n != size {
+				t.Errorf("%s size %d: echoed %d bytes", mode, size, n)
+			}
+		}
+	}
+}
+
+// TestWSMessageSizeDefaults: MessageSize 0 is exactly the old behaviour.
+func TestWSMessageSizeDefaults(t *testing.T) {
+	for mode, want := range map[string]int{wsModeEcho: len("payload"), wsModeLargeEcho: wsLargePayloadSize} {
+		c, err := newWSClient("127.0.0.1", "1", "/ws", Config{Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(c.(*wsClient).payload); got != want {
+			t.Errorf("%s: default payload %d bytes, want %d", mode, got, want)
+		}
+		c.Close()
+	}
+}
+
+func TestWSMessageSizeValidation(t *testing.T) {
+	base := Config{URL: "http://x/ws", Method: "GET", Connections: 1, Workers: 1, Duration: time.Second, Mode: wsModeLargeEcho}
+	if err := withMod(base, func(c *Config) { c.MessageSize = 1 << 20 }).Validate(); err != nil {
+		t.Errorf("1 MiB rejected: %v", err)
+	}
+	for name, c := range map[string]Config{
+		"negative":       withMod(base, func(c *Config) { c.MessageSize = -1 }),
+		"over cap":       withMod(base, func(c *Config) { c.MessageSize = wsMaxMessageSize + 1 }),
+		"hub":            withMod(base, func(c *Config) { c.Mode = wsModeHub; c.MessageSize = 8 }),
+		"sse":            withMod(base, func(c *Config) { c.Mode = sseMode; c.MessageSize = 8 }),
+		"http (no mode)": withMod(base, func(c *Config) { c.Mode = ""; c.MessageSize = 8 }),
+	} {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
+	}
+}
+
 func TestWSHubReceives(t *testing.T) {
 	srv := wsTestServer(t)
 	defer srv.Close()
