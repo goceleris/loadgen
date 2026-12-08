@@ -21,7 +21,8 @@ import (
 // keeps the timer's wake-up ahead of it.
 const schedSpinWindow = 1500 * time.Microsecond
 
-// Scheduler wait names, reported as Result.SchedulerWait.
+// Scheduler wait names, reported as Result.SchedulerWait and accepted by
+// Config.SchedulerWait (with SchedulerWaitAuto).
 const (
 	// SchedulerWaitSpin: a timer until schedSpinWindow before each tick, then
 	// a yielding clock poll (runtime.Gosched between reads).
@@ -30,42 +31,65 @@ const (
 	// scheduler goroutine). On an idle Linux runtime a sub-millisecond wait
 	// can end up to about 1 ms late (see schedSpinWindow).
 	SchedulerWaitTimer = "timer"
+	// SchedulerWaitAuto (or ""): schedWait picks the wait from the client's
+	// size. Only valid in Config.SchedulerWait, never reported.
+	SchedulerWaitAuto = "auto"
 )
+
+// schedWaitForcedReason is Result.SchedulerWaitReason when Config.SchedulerWait
+// (the CLI's -sched-wait) named the wait.
+const schedWaitForcedReason = "forced by the flag"
 
 // The spin needs CPU the workers do not: one P polling, plus the runtime's
-// spinning threads (1.25-1.75 cores measured, loadgen#102). With less than
-// schedSpinMinCPUs usable CPUs, or a cgroup CPU quota under
-// schedSpinMinQuota, it starves the workers instead (goceleris/loadgen#123,
-// review of 8 Dec 2026, a socket server in containers: on 2 real cores one
-// connection at 2k-10k/s held 0.20-0.70 of its rate with p50 0.8-3.2 s, and
-// 64 connections had p99 7-10 ms against 1.3-1.6 ms; under a 1-CPU quota,
-// where Go sets GOMAXPROCS to 2, p99 was 27-48 ms and 79k/s held 0.85). At 3
-// usable CPUs, and at a 2-CPU quota with more CPUs to run on, the spin held
-// every rate and cut one connection's p50 from about 0.7 ms to 30-120 us. It
-// also needs schedSpinMinProcs Ps: at GOMAXPROCS 2 with 3 usable CPUs and the
-// server in the same process, one connection's p50 rose to 0.2-1.1 ms and p99
-// to 6-7 ms, against about 0.7 ms and 1.5 ms with the timer.
+// spinning threads (1.25-1.75 cores measured, loadgen#102). On a small client
+// it makes the tail worse than the timer instead (goceleris/loadgen#123
+// reviews of 8 Dec 2026, a socket server in containers, three windows per
+// arm): on 2 real cores one connection at 2k-10k/s held 0.20-0.70 of its rate
+// with p50 0.8-3.2 s; under a 1-CPU quota (GOMAXPROCS 2) p99 was 27-48 ms; at
+// 3 real cores, 64 connections at 79k/s had p99 3.6 ms against 1.6 ms, and
+// under a 2.5-CPU quota 12.2 ms against 1.2 ms; at 4 real cores the p99
+// median won but p999 was worse on three rows (8.6 against 1.9 ms, 3.2
+// against 1.7, 2.1 against 1.6). No client larger than 4 CPUs was measured
+// against the timer; the cluster calibration runs on a 32-CPU client. The
+// automatic rule therefore spins only from 16 CPUs, 16 Ps and a quota of 16
+// (or none): 16 is a margin above the worse tail measured up to 4, not a
+// measured boundary. Config.SchedulerWait forces either wait on any client.
 const (
-	schedSpinMinCPUs  = 3
-	schedSpinMinProcs = 3
-	schedSpinMinQuota = 2.0
+	schedSpinMinCPUs  = 16
+	schedSpinMinProcs = 16
+	schedSpinMinQuota = 16.0
 )
 
-// schedWait picks the wait between ticks of a rated run and says why.
-// shards is the number of scheduler goroutines, procs GOMAXPROCS, cpus the
-// CPUs the process may run on (its affinity mask), quota the cgroup CPU
-// quota in CPUs (0: none set). The spin is used only with one scheduler
+// pickSchedWait applies Config.SchedulerWait: SchedulerWaitSpin or
+// SchedulerWaitTimer force that wait (reason schedWaitForcedReason; a forced
+// spin spins in every scheduler goroutine, whatever their count), anything
+// else (SchedulerWaitAuto or "") is schedWait's choice, its reason prefixed
+// "auto: ".
+func pickSchedWait(mode string, shards, procs, cpus int, quota float64) (precise bool, reason string) {
+	switch mode {
+	case SchedulerWaitSpin:
+		return true, schedWaitForcedReason
+	case SchedulerWaitTimer:
+		return false, schedWaitForcedReason
+	}
+	precise, reason = schedWait(shards, procs, cpus, quota)
+	return precise, "auto: " + reason
+}
+
+// schedWait is the automatic choice of the wait between ticks of a rated run,
+// and why. shards is the number of scheduler goroutines, procs GOMAXPROCS,
+// cpus the CPUs the process may run on (its affinity mask), quota the cgroup
+// CPU quota in CPUs (0: none set). The spin is used only with one scheduler
 // goroutine (rates up to SchedulerShardRate, where a run can have one or a
 // few connections and an otherwise idle runtime, so a timer alone rounds
 // sub-millisecond waits up to about 1 ms), GOMAXPROCS of at least
-// schedSpinMinProcs (the polling goroutine holds a P the workers then share
-// with one other), at least schedSpinMinCPUs usable CPUs and a quota of at
-// least schedSpinMinQuota. Everything else waits on the timer. Above
-// SchedulerShardRate the shards keep the timer: k polling shards would hold k
-// Ps that the workers need, and at those rates many connections keep the
-// network poller busy (loadgen#102 measured 2-63 us of timer lateness with a
-// busy poller; an idle runtime still rounds, which the cluster calibration of
-// #102 measures).
+// schedSpinMinProcs, at least schedSpinMinCPUs usable CPUs and a quota of at
+// least schedSpinMinQuota (or none). Everything else waits on the timer.
+// Above SchedulerShardRate the shards keep the timer: k polling shards would
+// hold k Ps that the workers need, and at those rates many connections keep
+// the network poller busy (loadgen#102 measured 2-63 us of timer lateness
+// with a busy poller; an idle runtime still rounds, which the cluster
+// calibration of #102 measures).
 func schedWait(shards, procs, cpus int, quota float64) (precise bool, reason string) {
 	q := "none"
 	if quota > 0 {

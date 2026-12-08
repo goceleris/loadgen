@@ -185,13 +185,22 @@ type Config struct {
 	// on the CPU. 1 forces
 	// the single goroutine scheduler. The intended times are the same for
 	// every value; only the number of goroutines that emit them changes.
-	// With one goroutine, GOMAXPROCS >= 3, at least 3 usable CPUs and a
-	// cgroup CPU quota of at least 2 (or none), the wait between ticks is the
-	// spin (a timer, then a yielding clock poll for the last 1.5 ms, so a
-	// sub-millisecond wait is not rounded up to about 1 ms on Linux);
-	// otherwise each goroutine waits on a timer alone (loadgen#102). The
-	// Result names the wait in SchedulerWait and SchedulerWaitReason.
 	SchedulerShards int
+
+	// SchedulerWait is the wait between ticks of a rated run (the CLI's
+	// -sched-wait): SchedulerWaitAuto or "" (the default), SchedulerWaitSpin
+	// or SchedulerWaitTimer. The spin is a timer, then a yielding clock poll
+	// for the last 1.5 ms, so a sub-millisecond wait is not rounded up to
+	// about 1 ms on Linux (loadgen#102); it costs 1.25-1.75 cores while the
+	// run is active. The timer is a timer alone. Auto is conservative: it
+	// spins only with one scheduler goroutine, at least 16 usable CPUs,
+	// GOMAXPROCS of at least 16 and a cgroup CPU quota of at least 16 (or
+	// none), and waits on the timer otherwise (the spin's tail was worse than
+	// the timer's on clients of up to 4 CPUs; 16 is a margin, not a measured
+	// boundary). Spin or timer force that wait on any client, a forced spin
+	// in every scheduler goroutine. The Result names the wait in
+	// SchedulerWait and why in SchedulerWaitReason.
+	SchedulerWait string
 
 	// Peer enables federation: the loadgen instance becomes the
 	// coordinator for a sidecar instance running at this host:port. Both
@@ -301,6 +310,11 @@ func (c Config) Validate() error {
 	}
 	if c.SchedulerShards < 0 {
 		return errors.New("loadgen: SchedulerShards must be non-negative")
+	}
+	switch c.SchedulerWait {
+	case "", SchedulerWaitAuto, SchedulerWaitSpin, SchedulerWaitTimer:
+	default:
+		return fmt.Errorf("loadgen: SchedulerWait %q: want %q, %q or %q", c.SchedulerWait, SchedulerWaitAuto, SchedulerWaitSpin, SchedulerWaitTimer)
 	}
 	usesH2Pool := c.HTTP2 || c.H2CUpgrade || (c.Mix != nil && (c.Mix.H2 > 0 || c.Mix.Upgrade > 0))
 	if !usesH2Pool && c.Connections < 1 {
@@ -731,7 +745,7 @@ func (b *Benchmarker) Run(ctx context.Context) (*Result, error) {
 		schedDone = make(chan struct{})
 		procs := runtime.GOMAXPROCS(0)
 		b.schedulerShards = schedulerShards(b.config.Rate, b.config.SchedulerShards, procs)
-		precise, why := schedWait(b.schedulerShards, procs, usableCPUs(), cgroupCPUQuota())
+		precise, why := pickSchedWait(b.config.SchedulerWait, b.schedulerShards, procs, usableCPUs(), cgroupCPUQuota())
 		b.schedulerWait, b.schedulerWaitReason = SchedulerWaitTimer, why
 		if precise {
 			b.schedulerWait = SchedulerWaitSpin

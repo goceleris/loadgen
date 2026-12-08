@@ -40,9 +40,10 @@ type Result struct {
 	// SchedulerWait is the rated run's wait between ticks: "spin" (a timer,
 	// then a yielding clock poll for the last 1.5 ms) or "timer" (a timer
 	// alone, which an idle Linux runtime can end up to about 1 ms late).
-	// SchedulerWaitReason says why it was picked (the goroutine count,
-	// GOMAXPROCS, the usable CPUs and the cgroup CPU quota). Omitted in
-	// saturation mode.
+	// SchedulerWaitReason says why: "forced by the flag" when
+	// Config.SchedulerWait (-sched-wait) named the wait, otherwise "auto: "
+	// and the rule's reading (the goroutine count, GOMAXPROCS, the usable
+	// CPUs and the cgroup CPU quota). Omitted in saturation mode.
 	SchedulerWait       string `json:"scheduler_wait,omitempty"`
 	SchedulerWaitReason string `json:"scheduler_wait_reason,omitempty"`
 

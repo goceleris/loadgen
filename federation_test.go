@@ -32,6 +32,7 @@ func TestFederationCoordinatorAndSidecar(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(1)
+	var sidecarWait string // the SchedulerWait the sidecar ran with
 
 	base := Config{
 		Method:      "GET",
@@ -49,6 +50,7 @@ func TestFederationCoordinatorAndSidecar(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err := sc.Serve(ctx, base, func(rctx context.Context, cfg Config) (*Result, error) {
+			sidecarWait = cfg.SchedulerWait
 			b, berr := New(cfg)
 			if berr != nil {
 				return nil, berr
@@ -69,6 +71,8 @@ func TestFederationCoordinatorAndSidecar(t *testing.T) {
 		Workers:     4,
 		Warmup:      0,
 		Peer:        addr,
+		// A forced wait is forwarded in the start frame.
+		SchedulerWait: SchedulerWaitTimer,
 	}
 	b, err := New(primaryCfg)
 	if err != nil {
@@ -81,6 +85,9 @@ func TestFederationCoordinatorAndSidecar(t *testing.T) {
 
 	wg.Wait()
 
+	if sidecarWait != SchedulerWaitTimer {
+		t.Errorf("sidecar SchedulerWait %q, want the coordinator's forced %q", sidecarWait, SchedulerWaitTimer)
+	}
 	if result.Federation == nil {
 		t.Fatal("expected Federation stats")
 	}

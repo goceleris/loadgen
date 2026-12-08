@@ -230,21 +230,32 @@ measures `time.Since(intended)` of the slot it holds. The automatic count is cap
 federated run the sidecar takes the coordinator's explicit `-sched-shards` and otherwise decides its own
 count from its rate.
 
-Between ticks, with one scheduler goroutine (the automatic count up to 80k rps) on a client with GOMAXPROCS
-of 3 or more, at least 3 usable CPUs (the affinity mask) and a cgroup CPU quota of at least 2 CPUs (or none),
-loadgen uses the **spin** wait: it sleeps on a timer until 1.5 ms before the next intended time, then polls
-the clock, yielding the CPU to ready goroutines between reads. On Linux a timer wait under 1 ms otherwise
-ends up to about 1 ms late when the process is idle (the runtime waits in whole milliseconds), which was
-recorded as about 1 ms of latency on one-connection rated runs (loadgen#102). The spin costs 1.25-1.75
-cores of the client while such a run is active (1.44-1.72 measured on 4-vCPU amd64 CI runners). On a smaller
-client it starves the workers instead (2 real cores, or a 1-CPU quota where Go sets GOMAXPROCS to 2: one
-connection held 0.2-0.7 of its rate with p50 near a second; at GOMAXPROCS 2 on 3 CPUs its p99 rose to
-6-7 ms), so there, above 80k rps, and with an explicit
-count of 2 or more, each goroutine uses the **timer** wait: a timer for the whole wait, one reused timer per
-goroutine. Above 80k rps k polling goroutines would take k cores from the workers, and many connections keep
-the network poller busy (loadgen#102 measured timer lateness of 2-63 us with a busy poller; the cluster
-calibration of #102 measures it at the rates that matter). Rated results name the wait in `scheduler_wait`
-and why in `scheduler_wait_reason`, and the CLI prints `rated: scheduler wait = <spin|timer> (<why>)`.
+The wait between ticks is set by `-sched-wait` (`Config.SchedulerWait`): `auto` (the default), `spin` or
+`timer`.
+
+- **spin**: a timer until 1.5 ms before the next intended time, then a clock poll that yields the CPU to
+  ready goroutines between reads. On Linux a timer wait under 1 ms otherwise ends up to about 1 ms late when
+  the process is idle (the runtime waits in whole milliseconds), which was recorded as about 1 ms of latency
+  on one-connection rated runs (loadgen#102). The spin costs 1.25-1.75 cores of the client while a rated run
+  is active (1.44-1.72 measured on 4-vCPU amd64 CI runners).
+- **timer**: a timer for the whole wait, one reused timer per scheduler goroutine.
+- **auto** is conservative: it spins only with one scheduler goroutine (the automatic count up to 80k rps),
+  at least 16 usable CPUs (the affinity mask), GOMAXPROCS of at least 16 and a cgroup CPU quota of at least
+  16 CPUs (or none), and uses the timer otherwise.
+  - Measured: on clients of up to 4 CPUs the spin's tail was worse than the timer's (2 real cores: one
+    connection held 0.2-0.7 of its rate; 3 real cores, 64 connections at 79k/s: p99 3.6 ms against 1.6 ms;
+    4 real cores: p999 up to 8.6 ms against 1.9 ms). The cluster calibration of #102 runs on a 32-CPU client.
+  - 16 is a margin above what was measured, not a measured boundary.
+  - On a smaller client dedicated to loadgen, `-sched-wait spin` forces the spin. Check its tail against a
+    `-sched-wait timer` run on that client first.
+- A forced `spin` spins in every scheduler goroutine, so above 80k rps it holds one P per goroutine. Above
+  80k rps auto keeps the timer: many connections keep the network poller busy (loadgen#102 measured timer
+  lateness of 2-63 us with a busy poller; the cluster calibration of #102 measures it at the rates that
+  matter).
+
+Rated results name the wait in `scheduler_wait` and why in `scheduler_wait_reason` (`forced by the flag`,
+or `auto: ` and the rule's reading), and the CLI prints `rated: scheduler wait = <spin|timer> (<why>)`.
+Compare rated results only between runs of the same `loadgen_version` and `scheduler_wait`.
 
 `-rate` (constant rate, coordinated-omission corrected) and `-max-rps` are independent rate controls.
 `-max-rps` only paces each closed-loop worker on its own to at most `max(1, max-rps / workers)` req/s
@@ -259,7 +270,7 @@ measurements client-side.
 
 - Start a **sidecar** on the second host: `loadgen -sidecar :9099`. It binds, waits for one
   coordinator, and takes the run's settings from the coordinator's start frame: URL, duration, rate,
-  connection and worker counts, and the HTTP/2 switch. Other settings (method, headers, body, `-close`,
+  connection and worker counts, the HTTP/2 switch, and a forced `-sched-wait` (spin or timer). Other settings (method, headers, body, `-close`,
   `-mode`, `-mix`, `-h2c-upgrade`, `-insecure`, `-max-rps`, warmup) are not forwarded, and the
   sidecar runs without a warmup.
 - Start the **coordinator** with `-peer <sidecar-host>:9099` plus the usual flags. It dials the sidecar,
@@ -328,6 +339,7 @@ loadgen [flags] -url <target>
 | `-insecure` | `false` | Skip TLS certificate verification. |
 | `-max-rps int` | `0` | Paces each worker on its own to `max(1, max-rps / workers)` req/s (integer division). There is no shared cap: with more workers than `max-rps` the total exceeds it. `0` = unlimited; ignored in rated mode. |
 | `-rate float` | `0` | Constant request rate (req/s). `>0` enables rated mode with coordinated-omission correction. |
+| `-sched-wait string` | `auto` | Rated mode: the wait between ticks, `auto` \| `spin` \| `timer` (see Rated mode). |
 | `-peer host:port` | | Federation coordinator: dial a sidecar and merge its histogram. |
 | `-sidecar host:port` | | Run as a federation sidecar; all workload settings come from the coordinator. |
 | `-out string` | | Also write the JSON result to this file (in addition to stdout). |
@@ -427,7 +439,7 @@ empty (`omitempty`).
 | `target_rps` | float64 | Requested rate; meaningful only when `rated_mode`. *(optional)* |
 | `scheduler_shards` | int | Number of scheduler goroutines that emitted the intended times (rated only). *(optional)* |
 | `scheduler_wait` | string | Wait between ticks of a rated run: `"spin"` (timer, then a yielding clock poll for the last 1.5 ms) or `"timer"` (a timer alone). *(optional)* |
-| `scheduler_wait_reason` | string | Why that wait was picked: goroutine count, usable CPUs, cgroup CPU quota, GOMAXPROCS. *(optional)* |
+| `scheduler_wait_reason` | string | Why that wait was picked: `forced by the flag`, or `auto: ` and the goroutine count, usable CPUs, cgroup CPU quota and GOMAXPROCS. *(optional)* |
 | `histogram` | base64 bytes | V2-compressed HdrHistogram of the full distribution (ns, up to 30 s, 3 significant digits). *(optional)* |
 | `client_cpu_percent` | float64 | Whole-host CPU% over the run, from `/proc/stat` (Linux only). *(optional)* |
 | `cpu_pct_p95` | float64 | P95 of the 1 Hz process-CPU sampler. *(optional)* |
