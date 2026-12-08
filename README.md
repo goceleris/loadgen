@@ -236,8 +236,9 @@ the CPU to ready goroutines between reads. On Linux a timer wait under 1 ms othe
 1 ms late when the process is idle (the runtime waits in whole milliseconds), which was recorded as
 about 1 ms of latency on one-connection rated runs (loadgen#102). The poll keeps up to about one core
 busy while the period is under 1.5 ms. Above 80k rps, or with an explicit count of 2 or more, each goroutine
-waits on a timer alone: there the network poller is busy and wakes timers on time, and k polling
-goroutines would take k cores from the workers.
+waits on a timer alone, as before: k polling goroutines would take k cores from the workers, and at those
+rates many connections keep the network poller busy (loadgen#102 measured timer lateness of 2-63 us with a
+busy poller; the cluster calibration of #102 measures it at the rates that matter).
 
 `-rate` (constant rate, coordinated-omission corrected) and `-max-rps` are independent rate controls.
 `-max-rps` only paces each closed-loop worker on its own to at most `max(1, max-rps / workers)` req/s

@@ -206,7 +206,14 @@ func TestShardedSchedulerStopsOnCancel(t *testing.T) {
 				slots := make(chan time.Time, 1) // nobody reads: every shard blocks on the send
 				done := make(chan struct{})
 				go b.rateSchedulerShards(ctx, time.Now(), slots, done, k, precise)
-				time.Sleep(50 * time.Millisecond)
+				// Cancel once the channel is full (the shards are then blocked
+				// on the send), not after a fixed sleep.
+				for deadline := time.Now().Add(5 * time.Second); len(slots) < cap(slots); {
+					if time.Now().After(deadline) {
+						t.Fatalf("k=%d: the scheduler sent nothing in 5s", k)
+					}
+					time.Sleep(time.Millisecond)
+				}
 				cancel()
 				select {
 				case <-done:

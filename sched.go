@@ -26,9 +26,10 @@ const schedSpinWindow = 1500 * time.Microsecond
 // otherwise idle runtime, so a timer alone rounds sub-millisecond waits up to
 // about 1 ms) and at least two Ps (a polling goroutine on the only P would
 // keep it from polling the network). Above SchedulerShardRate the shards keep
-// the timer: there the network poller is busy (many connections in flight),
-// which wakes timers within tens of microseconds, and k polling shards would
-// hold k Ps that the workers need.
+// the timer, as in v1.4.15: k polling shards would hold k Ps that the workers
+// need, and at those rates many connections keep the network poller busy
+// (loadgen#102 measured 2-63 us of timer lateness with a busy poller; an idle
+// runtime still rounds, which the cluster calibration of #102 measures).
 func preciseSchedWait(shards, procs int) bool {
 	return shards == 1 && procs >= 2
 }
