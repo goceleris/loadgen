@@ -231,14 +231,15 @@ federated run the sidecar takes the coordinator's explicit `-sched-shards` and o
 count from its rate.
 
 Between ticks, with one scheduler goroutine (the automatic count up to 80k rps) on a client with GOMAXPROCS
-of 2 or more, at least 3 usable CPUs (the affinity mask) and a cgroup CPU quota of at least 2 CPUs (or none),
+of 3 or more, at least 3 usable CPUs (the affinity mask) and a cgroup CPU quota of at least 2 CPUs (or none),
 loadgen uses the **spin** wait: it sleeps on a timer until 1.5 ms before the next intended time, then polls
 the clock, yielding the CPU to ready goroutines between reads. On Linux a timer wait under 1 ms otherwise
 ends up to about 1 ms late when the process is idle (the runtime waits in whole milliseconds), which was
 recorded as about 1 ms of latency on one-connection rated runs (loadgen#102). The spin costs 1.25-1.75
 cores of the client while such a run is active (1.44-1.72 measured on 4-vCPU amd64 CI runners). On a smaller
 client it starves the workers instead (2 real cores, or a 1-CPU quota where Go sets GOMAXPROCS to 2: one
-connection held 0.2-0.7 of its rate with p50 near a second), so there, above 80k rps, and with an explicit
+connection held 0.2-0.7 of its rate with p50 near a second; at GOMAXPROCS 2 on 3 CPUs its p99 rose to
+6-7 ms), so there, above 80k rps, and with an explicit
 count of 2 or more, each goroutine uses the **timer** wait: a timer for the whole wait, one reused timer per
 goroutine. Above 80k rps k polling goroutines would take k cores from the workers, and many connections keep
 the network poller busy (loadgen#102 measured timer lateness of 2-63 us with a busy poller; the cluster

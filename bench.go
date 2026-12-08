@@ -185,7 +185,7 @@ type Config struct {
 	// on the CPU. 1 forces
 	// the single goroutine scheduler. The intended times are the same for
 	// every value; only the number of goroutines that emit them changes.
-	// With one goroutine, GOMAXPROCS >= 2, at least 3 usable CPUs and a
+	// With one goroutine, GOMAXPROCS >= 3, at least 3 usable CPUs and a
 	// cgroup CPU quota of at least 2 (or none), the wait between ticks is the
 	// spin (a timer, then a yielding clock poll for the last 1.5 ms, so a
 	// sub-millisecond wait is not rounded up to about 1 ms on Linux);

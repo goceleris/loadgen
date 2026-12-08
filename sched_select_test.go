@@ -14,10 +14,10 @@ import (
 )
 
 // TestSchedWaitRule: the spin only with one scheduler goroutine, GOMAXPROCS
-// >= 2, at least 3 usable CPUs and a cgroup CPU quota of at least 2 (or
+// >= 3, at least 3 usable CPUs and a cgroup CPU quota of at least 2 (or
 // none); the timer otherwise, with the reason (goceleris/loadgen#123 review:
 // 2 real cores, or a 1-CPU quota where Go sets GOMAXPROCS to 2, starved the
-// workers).
+// workers; GOMAXPROCS 2 on 3 CPUs raised one connection's p99 to 6-7 ms).
 func TestSchedWaitRule(t *testing.T) {
 	cases := []struct {
 		shards, procs, cpus int
@@ -27,11 +27,13 @@ func TestSchedWaitRule(t *testing.T) {
 	}{
 		{1, 32, 32, 0, true, "usable CPUs 32, cgroup CPU quota none, GOMAXPROCS 32"},
 		{1, 3, 3, 0, true, "usable CPUs 3"},
-		{1, 2, 8, 2, true, "cgroup CPU quota 2,"},     // --cpus 2 on 8 host CPUs: held in the review
-		{1, 2, 2, 0, false, "usable CPUs 2 < 3"},      // 2 real cores: starved in the review
-		{1, 2, 8, 1, false, "cgroup CPU quota 1 < 2"}, // --cpus 1 (GOMAXPROCS 2): starved
-		{1, 2, 8, 1.5, false, "cgroup CPU quota 1.5 < 2"},
-		{1, 1, 8, 0, false, "GOMAXPROCS 1 < 2"},
+		{1, 4, 8, 2, true, "cgroup CPU quota 2,"},
+		{1, 2, 8, 2, false, "GOMAXPROCS 2 < 3"},
+		{1, 2, 3, 0, false, "GOMAXPROCS 2 < 3"},
+		{1, 3, 2, 0, false, "usable CPUs 2 < 3"},
+		{1, 8, 8, 1, false, "cgroup CPU quota 1 < 2"},
+		{1, 8, 8, 1.5, false, "cgroup CPU quota 1.5 < 2"},
+		{1, 1, 8, 0, false, "GOMAXPROCS 1 < 3"},
 		{1, 4, 1, 0, false, "usable CPUs 1 < 3"},
 		{4, 32, 32, 0, false, "4 scheduler goroutines"},
 		{2, 32, 32, 0, false, "2 scheduler goroutines"},

@@ -41,9 +41,13 @@ const (
 // 64 connections had p99 7-10 ms against 1.3-1.6 ms; under a 1-CPU quota,
 // where Go sets GOMAXPROCS to 2, p99 was 27-48 ms and 79k/s held 0.85). At 3
 // usable CPUs, and at a 2-CPU quota with more CPUs to run on, the spin held
-// every rate and cut one connection's p50 from about 0.7 ms to 30-120 us.
+// every rate and cut one connection's p50 from about 0.7 ms to 30-120 us. It
+// also needs schedSpinMinProcs Ps: at GOMAXPROCS 2 with 3 usable CPUs and the
+// server in the same process, one connection's p50 rose to 0.2-1.1 ms and p99
+// to 6-7 ms, against about 0.7 ms and 1.5 ms with the timer.
 const (
 	schedSpinMinCPUs  = 3
+	schedSpinMinProcs = 3
 	schedSpinMinQuota = 2.0
 )
 
@@ -53,10 +57,10 @@ const (
 // quota in CPUs (0: none set). The spin is used only with one scheduler
 // goroutine (rates up to SchedulerShardRate, where a run can have one or a
 // few connections and an otherwise idle runtime, so a timer alone rounds
-// sub-millisecond waits up to about 1 ms), GOMAXPROCS of at least 2 (a
-// polling goroutine on the only P would keep it from polling the network), at
-// least schedSpinMinCPUs usable CPUs and a quota of at least
-// schedSpinMinQuota. Everything else waits on the timer. Above
+// sub-millisecond waits up to about 1 ms), GOMAXPROCS of at least
+// schedSpinMinProcs (the polling goroutine holds a P the workers then share
+// with one other), at least schedSpinMinCPUs usable CPUs and a quota of at
+// least schedSpinMinQuota. Everything else waits on the timer. Above
 // SchedulerShardRate the shards keep the timer: k polling shards would hold k
 // Ps that the workers need, and at those rates many connections keep the
 // network poller busy (loadgen#102 measured 2-63 us of timer lateness with a
@@ -70,8 +74,8 @@ func schedWait(shards, procs, cpus int, quota float64) (precise bool, reason str
 	switch {
 	case shards != 1:
 		return false, fmt.Sprintf("%d scheduler goroutines; the spin is used with one only", shards)
-	case procs < 2:
-		return false, fmt.Sprintf("GOMAXPROCS %d < 2", procs)
+	case procs < schedSpinMinProcs:
+		return false, fmt.Sprintf("GOMAXPROCS %d < %d", procs, schedSpinMinProcs)
 	case cpus < schedSpinMinCPUs:
 		return false, fmt.Sprintf("usable CPUs %d < %d", cpus, schedSpinMinCPUs)
 	case quota > 0 && quota < schedSpinMinQuota:
