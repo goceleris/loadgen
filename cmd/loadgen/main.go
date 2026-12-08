@@ -187,6 +187,9 @@ func main() {
 		log.Fatalf("benchmark failed: %v", err)
 	}
 
+	if result.SchedulerWait != "" {
+		fmt.Fprintf(os.Stderr, "rated: scheduler wait = %s (%s)\n", result.SchedulerWait, result.SchedulerWaitReason)
+	}
 	if result.Warmup != nil {
 		fmt.Fprintf(os.Stderr, "warmup: %d ok, %d errors (%d connect)\n",
 			result.Warmup.Requests, result.Warmup.Errors, result.Warmup.ConnectErrors)

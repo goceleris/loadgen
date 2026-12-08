@@ -2,8 +2,10 @@ package loadgen
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -19,19 +21,63 @@ import (
 // keeps the timer's wake-up ahead of it.
 const schedSpinWindow = 1500 * time.Microsecond
 
-// preciseSchedWait reports whether a rated run's scheduler waits precisely
-// (timer, then a yielding clock poll for the last schedSpinWindow) rather
-// than on a timer alone. It does with one scheduler goroutine (rates up to
-// SchedulerShardRate, where a run can have one or a few connections and an
-// otherwise idle runtime, so a timer alone rounds sub-millisecond waits up to
-// about 1 ms) and at least two Ps (a polling goroutine on the only P would
-// keep it from polling the network). Above SchedulerShardRate the shards keep
-// the timer, as in v1.4.15: k polling shards would hold k Ps that the workers
-// need, and at those rates many connections keep the network poller busy
-// (loadgen#102 measured 2-63 us of timer lateness with a busy poller; an idle
-// runtime still rounds, which the cluster calibration of #102 measures).
-func preciseSchedWait(shards, procs int) bool {
-	return shards == 1 && procs >= 2
+// Scheduler wait names, reported as Result.SchedulerWait.
+const (
+	// SchedulerWaitSpin: a timer until schedSpinWindow before each tick, then
+	// a yielding clock poll (runtime.Gosched between reads).
+	SchedulerWaitSpin = "spin"
+	// SchedulerWaitTimer: a timer for the whole wait (one reused timer per
+	// scheduler goroutine). On an idle Linux runtime a sub-millisecond wait
+	// can end up to about 1 ms late (see schedSpinWindow).
+	SchedulerWaitTimer = "timer"
+)
+
+// The spin needs CPU the workers do not: one P polling, plus the runtime's
+// spinning threads (1.25-1.75 cores measured, loadgen#102). With less than
+// schedSpinMinCPUs usable CPUs, or a cgroup CPU quota under
+// schedSpinMinQuota, it starves the workers instead (goceleris/loadgen#123,
+// review of 8 Dec 2026, a socket server in containers: on 2 real cores one
+// connection at 2k-10k/s held 0.20-0.70 of its rate with p50 0.8-3.2 s, and
+// 64 connections had p99 7-10 ms against 1.3-1.6 ms; under a 1-CPU quota,
+// where Go sets GOMAXPROCS to 2, p99 was 27-48 ms and 79k/s held 0.85). At 3
+// usable CPUs, and at a 2-CPU quota with more CPUs to run on, the spin held
+// every rate and cut one connection's p50 from about 0.7 ms to 30-120 us.
+const (
+	schedSpinMinCPUs  = 3
+	schedSpinMinQuota = 2.0
+)
+
+// schedWait picks the wait between ticks of a rated run and says why.
+// shards is the number of scheduler goroutines, procs GOMAXPROCS, cpus the
+// CPUs the process may run on (its affinity mask), quota the cgroup CPU
+// quota in CPUs (0: none set). The spin is used only with one scheduler
+// goroutine (rates up to SchedulerShardRate, where a run can have one or a
+// few connections and an otherwise idle runtime, so a timer alone rounds
+// sub-millisecond waits up to about 1 ms), GOMAXPROCS of at least 2 (a
+// polling goroutine on the only P would keep it from polling the network), at
+// least schedSpinMinCPUs usable CPUs and a quota of at least
+// schedSpinMinQuota. Everything else waits on the timer. Above
+// SchedulerShardRate the shards keep the timer: k polling shards would hold k
+// Ps that the workers need, and at those rates many connections keep the
+// network poller busy (loadgen#102 measured 2-63 us of timer lateness with a
+// busy poller; an idle runtime still rounds, which the cluster calibration of
+// #102 measures).
+func schedWait(shards, procs, cpus int, quota float64) (precise bool, reason string) {
+	q := "none"
+	if quota > 0 {
+		q = strconv.FormatFloat(quota, 'f', -1, 64)
+	}
+	switch {
+	case shards != 1:
+		return false, fmt.Sprintf("%d scheduler goroutines; the spin is used with one only", shards)
+	case procs < 2:
+		return false, fmt.Sprintf("GOMAXPROCS %d < 2", procs)
+	case cpus < schedSpinMinCPUs:
+		return false, fmt.Sprintf("usable CPUs %d < %d", cpus, schedSpinMinCPUs)
+	case quota > 0 && quota < schedSpinMinQuota:
+		return false, fmt.Sprintf("cgroup CPU quota %s < %g", q, schedSpinMinQuota)
+	}
+	return true, fmt.Sprintf("one scheduler goroutine, usable CPUs %d, cgroup CPU quota %s, GOMAXPROCS %d", cpus, q, procs)
 }
 
 // SchedulerShardRate is the highest intended-dispatch rate one scheduler
@@ -80,7 +126,7 @@ func schedulerShards(rate float64, configured, procs int) int {
 // worker measures time.Since(intended) of the slot it holds).
 //
 // k = 1 is the single scheduler goroutine. precise selects the wait between
-// ticks (see preciseSchedWait and waitUntil); it changes when a tick is
+// ticks (see schedWait and waitUntil); it changes when a tick is
 // released, never which ticks are emitted.
 //
 // done is closed after slots, once every shard has returned; the channel
@@ -142,14 +188,17 @@ func (b *Benchmarker) schedShard(ctx context.Context, start time.Time, slots cha
 // run ended first. *t is the shard's one timer, created on first use and reset
 // after (Go 1.23 timer semantics: Reset needs no drain).
 //
-// Not precise: one timer for the whole wait (the v1.4.15 wait; a sub-ms wait
-// can end about 1 ms late on an idle Linux runtime, see schedSpinWindow).
+// Not precise (SchedulerWaitTimer): one timer for the whole wait (v1.4.15's
+// timer wait, with the timer reused; a sub-ms wait can end about 1 ms late on
+// an idle Linux runtime, see schedSpinWindow).
 //
-// Precise: the timer covers the wait up to schedSpinWindow before next, then
-// the clock is polled with runtime.Gosched between reads, so any goroutine
-// that is ready (a worker) runs first and the tick is released within a few
-// microseconds of next. The poll costs CPU: about one P while the period is
-// shorter than schedSpinWindow, schedSpinWindow/period of one P above it.
+// Precise (SchedulerWaitSpin): the timer covers the wait up to
+// schedSpinWindow before next, then the clock is polled with runtime.Gosched
+// between reads, so any goroutine that is ready (a worker) runs first and the
+// tick is released within a few microseconds of next. The poll costs CPU:
+// 1.25-1.75 cores (one P polling plus the runtime's spinning threads; 1.44-1.72
+// on 4-vCPU amd64 CI) while the period is shorter than schedSpinWindow, less
+// above it. schedWait keeps it off clients too small to pay that.
 func (b *Benchmarker) waitUntil(ctx context.Context, next, now time.Time, precise bool, t **time.Timer) bool {
 	d := next.Sub(now)
 	if precise {

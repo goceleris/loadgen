@@ -37,6 +37,15 @@ type Result struct {
 	// another one made with the same LoadgenVersion and SchedulerShards rule.
 	SchedulerShards int `json:"scheduler_shards,omitempty"`
 
+	// SchedulerWait is the rated run's wait between ticks: "spin" (a timer,
+	// then a yielding clock poll for the last 1.5 ms) or "timer" (a timer
+	// alone, which an idle Linux runtime can end up to about 1 ms late).
+	// SchedulerWaitReason says why it was picked (the goroutine count,
+	// GOMAXPROCS, the usable CPUs and the cgroup CPU quota). Omitted in
+	// saturation mode.
+	SchedulerWait       string `json:"scheduler_wait,omitempty"`
+	SchedulerWaitReason string `json:"scheduler_wait_reason,omitempty"`
+
 	ClientCPUPercent float64           `json:"client_cpu_percent,omitempty"`
 	Timeseries       []TimeseriesPoint `json:"timeseries,omitempty"`
 

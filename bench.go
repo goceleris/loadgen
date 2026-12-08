@@ -185,10 +185,12 @@ type Config struct {
 	// on the CPU. 1 forces
 	// the single goroutine scheduler. The intended times are the same for
 	// every value; only the number of goroutines that emit them changes.
-	// With one goroutine (and GOMAXPROCS >= 2) the wait between ticks is
-	// precise (a timer, then a yielding clock poll for the last 1.5 ms, so a
-	// sub-millisecond wait is not rounded up to about 1 ms on Linux); with
-	// more, each goroutine waits on a timer alone (loadgen#102).
+	// With one goroutine, GOMAXPROCS >= 2, at least 3 usable CPUs and a
+	// cgroup CPU quota of at least 2 (or none), the wait between ticks is the
+	// spin (a timer, then a yielding clock poll for the last 1.5 ms, so a
+	// sub-millisecond wait is not rounded up to about 1 ms on Linux);
+	// otherwise each goroutine waits on a timer alone (loadgen#102). The
+	// Result names the wait in SchedulerWait and SchedulerWaitReason.
 	SchedulerShards int
 
 	// Peer enables federation: the loadgen instance becomes the
@@ -408,7 +410,13 @@ type Benchmarker struct {
 	// schedulerShards is the number of scheduler goroutines of a rated run
 	// (0 in saturation mode); reported on Result.SchedulerShards.
 	schedulerShards int
-	wg              sync.WaitGroup
+
+	// schedulerWait and schedulerWaitReason are the rated run's wait between
+	// ticks (SchedulerWaitSpin or SchedulerWaitTimer) and why it was picked;
+	// reported on Result.SchedulerWait / SchedulerWaitReason.
+	schedulerWait       string
+	schedulerWaitReason string
+	wg                  sync.WaitGroup
 }
 
 // recordFatal stores the first fatal error and signals Run/warmup to stop
@@ -723,7 +731,12 @@ func (b *Benchmarker) Run(ctx context.Context) (*Result, error) {
 		schedDone = make(chan struct{})
 		procs := runtime.GOMAXPROCS(0)
 		b.schedulerShards = schedulerShards(b.config.Rate, b.config.SchedulerShards, procs)
-		go b.rateSchedulerShards(runCtx, start, slots, schedDone, b.schedulerShards, preciseSchedWait(b.schedulerShards, procs))
+		precise, why := schedWait(b.schedulerShards, procs, usableCPUs(), cgroupCPUQuota())
+		b.schedulerWait, b.schedulerWaitReason = SchedulerWaitTimer, why
+		if precise {
+			b.schedulerWait = SchedulerWaitSpin
+		}
+		go b.rateSchedulerShards(runCtx, start, slots, schedDone, b.schedulerShards, precise)
 	}
 
 	if !continuous {
@@ -1060,17 +1073,19 @@ func (b *Benchmarker) buildResult(elapsed time.Duration) *Result {
 	throughput := float64(bytesRead) / elapsed.Seconds()
 
 	res := &Result{
-		LoadgenVersion:  Version,
-		SchedulerShards: b.schedulerShards,
-		Requests:        reqs,
-		Errors:          errs,
-		Duration:        elapsed,
-		RequestsPerSec:  rps,
-		ThroughputBPS:   throughput,
-		Latency:         rec.Percentiles(),
-		DialRetries:     snapshotDialRetries(),
-		ConnectErrors:   snapshotConnectErrors(),
-		Warmup:          b.warmupStats,
+		LoadgenVersion:      Version,
+		SchedulerShards:     b.schedulerShards,
+		SchedulerWait:       b.schedulerWait,
+		SchedulerWaitReason: b.schedulerWaitReason,
+		Requests:            reqs,
+		Errors:              errs,
+		Duration:            elapsed,
+		RequestsPerSec:      rps,
+		ThroughputBPS:       throughput,
+		Latency:             rec.Percentiles(),
+		DialRetries:         snapshotDialRetries(),
+		ConnectErrors:       snapshotConnectErrors(),
+		Warmup:              b.warmupStats,
 	}
 	if a := h1CloseAborts(b.raw); a != nil {
 		res.CloseAborts = a.Load()

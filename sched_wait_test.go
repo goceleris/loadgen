@@ -247,10 +247,11 @@ func TestSchedWaitLateness(t *testing.T) {
 // the cluster's fastest 1024-connection rows (saturation 1.14-1.38M; v1.4.13
 // achieved 455-480k there whatever the target). The sharded schedule
 // (ceil(1.2M / 80k) = 15 goroutines, forced, so the count does not depend on
-// this machine's GOMAXPROCS) must have sent at least 0.98 of the ticks due at
-// the stop (the defect showed as about 0.4: 455-480k of 1.2M; 0.98 leaves room
-// for a few ms of shard lag at the stop on a loaded runner). The single
-// goroutine is run and logged as the reference. This
+// this machine's GOMAXPROCS) must have sent at least 0.9 of the ticks due at
+// the stop (the defect showed as 0.38-0.77; 0.9 leaves room for tens of ms of
+// shard lag at the stop on a loaded 4-vCPU runner, where CI read 0.998), and
+// at least 2 scheduler goroutines must have run. The single goroutine is run
+// and logged as the reference. This
 // measures the scheduler and the channel only, not a request: the cluster
 // calibration decides the cap with real connections.
 //
@@ -267,6 +268,9 @@ func TestShardedSchedulerHoldsRate(t *testing.T) {
 	}
 	const rate = 1.2e6
 	k := schedulerShards(rate, 0, 1<<10)
+	if k < 2 {
+		t.Fatalf("schedulerShards(1.2M) = %d: the probe needs at least 2 scheduler goroutines", k)
+	}
 	for _, c := range []struct {
 		arm    waitArm
 		shards int
@@ -277,8 +281,18 @@ func TestShardedSchedulerHoldsRate(t *testing.T) {
 		p50, p99, mx := r.lateness()
 		t.Logf("%-14s sent %7d of %7d due by the stop (%.4f)  lateness p50=%8v p99=%8v max=%8v  cpu=%.2f cores",
 			label, r.sentByEnd, r.dueTicks, frac, p50, p99, mx, r.cpu.Seconds()/r.elapsed.Seconds())
-		if c.shards > 1 && frac < 0.98 {
-			t.Errorf("%s: sent %.4f of the ticks due at 1.2M/s, want at least 0.98", label, frac)
+		if c.shards > 1 {
+			// tick n is emitted by goroutine (n-1) % k: every one of them ran
+			used := map[int]bool{}
+			for _, n := range r.ticks {
+				used[(n-1)%c.shards] = true
+			}
+			if len(used) < 2 || len(used) != c.shards {
+				t.Errorf("%s: ticks came from %d of %d scheduler goroutines, want all (at least 2)", label, len(used), c.shards)
+			}
+		}
+		if c.shards > 1 && frac < 0.9 {
+			t.Errorf("%s: sent %.4f of the ticks due at 1.2M/s, want at least 0.9", label, frac)
 		}
 	}
 }
