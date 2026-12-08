@@ -50,7 +50,8 @@ const schedWaitForcedReason = "forced by the flag"
 // under a 2.5-CPU quota 12.2 ms against 1.2 ms; at 4 real cores the p99
 // median won but p999 was worse on three rows (8.6 against 1.9 ms, 3.2
 // against 1.7, 2.1 against 1.6). No client larger than 4 CPUs was measured
-// against the timer; the cluster calibration runs on a 32-CPU client. The
+// against the timer; whether a run spins is printed in its own "rated:
+// scheduler wait" line, with the CPUs, quota and GOMAXPROCS it read. The
 // automatic rule therefore spins only from 16 CPUs, 16 Ps and a quota of 16
 // (or none): 16 is a margin above the worse tail measured up to 4, not a
 // measured boundary. Config.SchedulerWait forces either wait on any client.
