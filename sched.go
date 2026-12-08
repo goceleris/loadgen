@@ -3,9 +3,35 @@ package loadgen
 import (
 	"context"
 	"math"
+	"runtime"
 	"sync"
 	"time"
 )
+
+// schedSpinWindow is how long before an intended time a precise wait stops
+// sleeping on a timer and polls the clock instead (see waitUntil). On Linux
+// the runtime turns any timer delay under 1 ms into a 1 ms epoll_wait when no
+// goroutine is runnable (runtime/netpoll_epoll.go: delay < 1e6 => waitms = 1),
+// and a delay d of 1 ms or more is waited in whole milliseconds, so a timer
+// wakes up to about 1 ms after its deadline in an idle process
+// (goceleris/loadgen#102: a 20 us timer fired 1.04 ms late at p50, a 200 us
+// timer 0.86 ms late). Sleeping only until 1.5 ms before the intended time
+// keeps the timer's wake-up ahead of it.
+const schedSpinWindow = 1500 * time.Microsecond
+
+// preciseSchedWait reports whether a rated run's scheduler waits precisely
+// (timer, then a yielding clock poll for the last schedSpinWindow) rather
+// than on a timer alone. It does with one scheduler goroutine (rates up to
+// SchedulerShardRate, where a run can have one or a few connections and an
+// otherwise idle runtime, so a timer alone rounds sub-millisecond waits up to
+// about 1 ms) and at least two Ps (a polling goroutine on the only P would
+// keep it from polling the network). Above SchedulerShardRate the shards keep
+// the timer: there the network poller is busy (many connections in flight),
+// which wakes timers within tens of microseconds, and k polling shards would
+// hold k Ps that the workers need.
+func preciseSchedWait(shards, procs int) bool {
+	return shards == 1 && procs >= 2
+}
 
 // SchedulerShardRate is the highest intended-dispatch rate one scheduler
 // goroutine is asked to carry. On the amd64 bench client one goroutine could
@@ -51,7 +77,14 @@ func schedulerShards(rate float64, configured, procs int) int {
 // intended order (by up to k-1 periods while every shard is on time, by a late
 // shard's lateness otherwise); nothing downstream depends on that order (a
 // worker measures time.Since(intended) of the slot it holds).
-func (b *Benchmarker) rateSchedulerShards(ctx context.Context, start time.Time, slots chan<- time.Time, done chan<- struct{}, k int) {
+//
+// k = 1 is the single scheduler goroutine. precise selects the wait between
+// ticks (see preciseSchedWait and waitUntil); it changes when a tick is
+// released, never which ticks are emitted.
+//
+// done is closed after slots, once every shard has returned; the channel
+// stays readable until drained.
+func (b *Benchmarker) rateSchedulerShards(ctx context.Context, start time.Time, slots chan<- time.Time, done chan<- struct{}, k int, precise bool) {
 	defer close(done)
 	period := time.Duration(float64(time.Second) / b.config.Rate)
 	if period <= 0 {
@@ -63,7 +96,7 @@ func (b *Benchmarker) rateSchedulerShards(ctx context.Context, start time.Time, 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b.schedShard(ctx, start, slots, period, j, k)
+			b.schedShard(ctx, start, slots, period, j, k, precise)
 		}()
 	}
 	wg.Wait()
@@ -71,9 +104,19 @@ func (b *Benchmarker) rateSchedulerShards(ctx context.Context, start time.Time, 
 	closeChanIfOpen(slots)
 }
 
-func (b *Benchmarker) schedShard(ctx context.Context, start time.Time, slots chan<- time.Time, period time.Duration, j, k int) {
+// schedShard emits shard j's intended times. A tick whose intended time has
+// passed is sent at once, so after a late wake-up every due tick goes out back
+// to back with its own intended time (coordinated-omission semantics: the
+// lateness is recorded by the worker, no tick is skipped).
+func (b *Benchmarker) schedShard(ctx context.Context, start time.Time, slots chan<- time.Time, period time.Duration, j, k int, precise bool) {
 	stride := period * time.Duration(k)
 	next := start.Add(period * time.Duration(j+1))
+	var t *time.Timer
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	for b.running.Load() {
 		select {
 		case <-ctx.Done():
@@ -81,12 +124,8 @@ func (b *Benchmarker) schedShard(ctx context.Context, start time.Time, slots cha
 		default:
 		}
 		if now := time.Now(); now.Before(next) {
-			t := time.NewTimer(next.Sub(now))
-			select {
-			case <-ctx.Done():
-				t.Stop()
+			if !b.waitUntil(ctx, next, now, precise, &t) {
 				return
-			case <-t.C:
 			}
 		}
 		select {
@@ -96,4 +135,50 @@ func (b *Benchmarker) schedShard(ctx context.Context, start time.Time, slots cha
 		}
 		next = next.Add(stride)
 	}
+}
+
+// waitUntil blocks until next (now is before next) and reports false if the
+// run ended first. *t is the shard's one timer, created on first use and reset
+// after (Go 1.23 timer semantics: Reset needs no drain).
+//
+// Not precise: one timer for the whole wait (the v1.4.15 wait; a sub-ms wait
+// can end about 1 ms late on an idle Linux runtime, see schedSpinWindow).
+//
+// Precise: the timer covers the wait up to schedSpinWindow before next, then
+// the clock is polled with runtime.Gosched between reads, so any goroutine
+// that is ready (a worker) runs first and the tick is released within a few
+// microseconds of next. The poll costs CPU: about one P while the period is
+// shorter than schedSpinWindow, schedSpinWindow/period of one P above it.
+func (b *Benchmarker) waitUntil(ctx context.Context, next, now time.Time, precise bool, t **time.Timer) bool {
+	d := next.Sub(now)
+	if precise {
+		d -= schedSpinWindow
+	}
+	if d > 0 {
+		if *t == nil {
+			*t = time.NewTimer(d)
+		} else {
+			(*t).Reset(d)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-(*t).C:
+		}
+	}
+	if !precise {
+		return true
+	}
+	for time.Now().Before(next) {
+		select {
+		case <-ctx.Done():
+			return false
+		default:
+		}
+		if !b.running.Load() {
+			return false
+		}
+		runtime.Gosched()
+	}
+	return true
 }

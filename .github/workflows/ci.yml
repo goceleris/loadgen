@@ -54,6 +54,15 @@ jobs:
       # under -race on a hosted runner; 300 s leaves room for a slow one.
       - name: Run tests
         run: go test -race -count=1 -timeout 300s -v ./...
+      # TestShardedSchedulerHoldsRate needs a build without the race detector:
+      # it skips under -race, so it runs here without it, and
+      # LOADGEN_PROBES_NO_SKIP turns a skip into a failure. TestSchedWaitLateness
+      # runs again here for its lateness and CPU figures without the race
+      # detector's overhead (loadgen#102).
+      - name: Scheduler rate probes (no -race)
+        env:
+          LOADGEN_PROBES_NO_SKIP: "1"
+        run: go test -count=1 -timeout 120s -v -run 'TestShardedSchedulerHoldsRate|TestSchedWaitLateness' .
 
   # govulncheck reports a known vulnerability only when this code can reach
   # the vulnerable symbol, and exits non-zero (3) when it finds one. It runs

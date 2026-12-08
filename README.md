@@ -230,6 +230,15 @@ measures `time.Since(intended)` of the slot it holds. The automatic count is cap
 federated run the sidecar takes the coordinator's explicit `-sched-shards` and otherwise decides its own
 count from its rate.
 
+Between ticks a single scheduler goroutine (the automatic count up to 80k rps, with GOMAXPROCS of 2 or
+more) sleeps on a timer until 1.5 ms before the next intended time and then polls the clock, yielding
+the CPU to ready goroutines between reads. On Linux a timer wait under 1 ms otherwise ends up to about
+1 ms late when the process is idle (the runtime waits in whole milliseconds), which was recorded as
+about 1 ms of latency on one-connection rated runs (loadgen#102). The poll keeps up to about one core
+busy while the period is under 1.5 ms. Above 80k rps, or with an explicit count of 2 or more, each goroutine
+waits on a timer alone: there the network poller is busy and wakes timers on time, and k polling
+goroutines would take k cores from the workers.
+
 `-rate` (constant rate, coordinated-omission corrected) and `-max-rps` are independent rate controls.
 `-max-rps` only paces each closed-loop worker on its own to at most `max(1, max-rps / workers)` req/s
 (no shared cap, so with more workers than `max-rps` the total exceeds it); latency is still measured
