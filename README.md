@@ -244,7 +244,9 @@ The wait between ticks is set by `-sched-wait` (`Config.SchedulerWait`): `auto` 
   16 CPUs (or none), and uses the timer otherwise.
   - Measured: on clients of up to 4 CPUs the spin's tail was worse than the timer's (2 real cores: one
     connection held 0.2-0.7 of its rate; 3 real cores, 64 connections at 79k/s: p99 3.6 ms against 1.6 ms;
-    4 real cores: p999 up to 8.6 ms against 1.9 ms). The cluster calibration of #102 runs on a 32-CPU client.
+    4 real cores: p999 up to 8.6 ms against 1.9 ms).
+  - Whether auto spins on a given client is printed in that run's own `rated: scheduler wait` line (and
+    `scheduler_wait_reason`), which names the usable CPUs, the cgroup CPU quota and GOMAXPROCS it read.
   - 16 is a margin above what was measured, not a measured boundary.
   - On a smaller client dedicated to loadgen, `-sched-wait spin` forces the spin. Check its tail against a
     `-sched-wait timer` run on that client first.

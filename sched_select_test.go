@@ -18,7 +18,7 @@ import (
 // none); the timer otherwise, with the reason. The rows include the shapes
 // where the #123 reviews measured the spin's tail worse than the timer's (2,
 // 3 and 4 real cores; quotas of 1, 2 and 2.5 CPUs; GOMAXPROCS 2 and 3), each
-// boundary at 15 and 16, and the 32-CPU cluster client.
+// boundary at 15 and 16, and a 32-CPU client.
 func TestSchedWaitRule(t *testing.T) {
 	cases := []struct {
 		shards, procs, cpus int
