@@ -48,6 +48,10 @@ type fedFrame struct {
 	Workers         int     `json:"workers,omitempty"`
 	HTTP2           bool    `json:"http2,omitempty"`
 
+	// SchedulerWait is the coordinator's Config.SchedulerWait when it
+	// forces one (spin or timer); empty leaves the sidecar on auto.
+	SchedulerWait string `json:"scheduler_wait,omitempty"`
+
 	// Result-side fields
 	Requests  int64  `json:"requests,omitempty"`
 	Errors    int64  `json:"errors,omitempty"`
@@ -157,6 +161,7 @@ func (c *FederationCoordinator) Start(startAt time.Time, cfg Config) error {
 		URL:             cfg.URL,
 		Rate:            cfg.Rate,
 		SchedulerShards: cfg.SchedulerShards,
+		SchedulerWait:   forcedSchedWait(cfg.SchedulerWait),
 		Connections:     cfg.Connections,
 		Workers:         cfg.Workers,
 		HTTP2:           cfg.HTTP2,
@@ -299,6 +304,9 @@ func (s *FederationSidecar) Serve(ctx context.Context, base Config, runFn func(c
 	if frame.SchedulerShards > 0 {
 		cfg.SchedulerShards = frame.SchedulerShards
 	}
+	if w := forcedSchedWait(frame.SchedulerWait); w != "" {
+		cfg.SchedulerWait = w
+	}
 	if frame.Rate > 0 {
 		cfg.Rate = frame.Rate
 	}
@@ -345,4 +353,15 @@ func (s *FederationSidecar) Serve(ctx context.Context, base Config, runFn func(c
 		return fmt.Errorf("federation: write result: %w", err)
 	}
 	return nil
+}
+
+// forcedSchedWait is the SchedulerWait a coordinator forwards to its sidecar:
+// spin or timer when the coordinator forces it, so both halves of a federated
+// run wait the same way; empty (the sidecar's own auto choice) otherwise, as
+// the sidecar decides its own shard count unless -sched-shards is explicit.
+func forcedSchedWait(w string) string {
+	if w == SchedulerWaitSpin || w == SchedulerWaitTimer {
+		return w
+	}
+	return ""
 }

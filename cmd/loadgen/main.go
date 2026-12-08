@@ -52,6 +52,7 @@ func main() {
 		maxRPS      = flag.Int("max-rps", 0, "max requests per second (0 = unlimited)")
 		rate        = flag.Float64("rate", 0, "constant request rate (req/s); >0 enables rated mode with intended-time latency (Gil Tene's coordinated-omission correction)")
 		schedShards = flag.Int("sched-shards", 0, "rated mode: number of goroutines that emit the intended times (0 = automatic, ceil(rate/80000); 1 = the single goroutine scheduler)")
+		schedWait   = flag.String("sched-wait", "auto", "rated mode: wait between ticks: auto | spin | timer (auto spins only with one scheduler goroutine and at least 16 CPUs, GOMAXPROCS and cgroup CPU quota; spin forces the clock poll, which costs about 1.5 cores, on any client)")
 		peer        = flag.String("peer", "", "federation: dial host:port of a sidecar loadgen and merge its histogram into the result")
 		sidecar     = flag.String("sidecar", "", "run as federation sidecar listening on host:port; ignores -duration etc. — settings come from the coordinator's start frame")
 		outFile     = flag.String("out", "", "write the JSON result to this file path (in addition to stdout)")
@@ -156,6 +157,7 @@ func main() {
 		MaxRPS:             *maxRPS,
 		Rate:               *rate,
 		SchedulerShards:    *schedShards,
+		SchedulerWait:      *schedWait,
 		Peer:               *peer,
 		CPUMonitor:         *cpuMonitor,
 		RecvQProbe:         *recvqProbe,
@@ -187,6 +189,9 @@ func main() {
 		log.Fatalf("benchmark failed: %v", err)
 	}
 
+	if result.SchedulerWait != "" {
+		fmt.Fprintf(os.Stderr, "rated: scheduler wait = %s (%s)\n", result.SchedulerWait, result.SchedulerWaitReason)
+	}
 	if result.Warmup != nil {
 		fmt.Fprintf(os.Stderr, "warmup: %d ok, %d errors (%d connect)\n",
 			result.Warmup.Requests, result.Warmup.Errors, result.Warmup.ConnectErrors)

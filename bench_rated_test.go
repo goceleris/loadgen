@@ -64,47 +64,55 @@ func TestRatedModeCoordinatedOmission(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping in short mode")
 	}
-	var count atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		n := count.Add(1)
-		// Stall hard for the first 30 requests, then run free.
-		if n <= 30 {
-			time.Sleep(150 * time.Millisecond)
-		}
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte("OK"))
-	}))
-	defer srv.Close()
+	// Both waits: auto (the timer on any client under 16 CPUs, so on CI) and
+	// the spin forced, so the spin's coordinated-omission semantics stay
+	// covered by a run through Run.
+	for _, wait := range []string{SchedulerWaitAuto, SchedulerWaitSpin} {
+		t.Run("wait="+wait, func(t *testing.T) {
+			var count atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n := count.Add(1)
+				// Stall hard for the first 30 requests, then run free.
+				if n <= 30 {
+					time.Sleep(150 * time.Millisecond)
+				}
+				w.WriteHeader(200)
+				_, _ = w.Write([]byte("OK"))
+			}))
+			defer srv.Close()
 
-	cfg := Config{
-		URL:         srv.URL,
-		Method:      "GET",
-		Duration:    3 * time.Second,
-		Connections: 4,
-		Workers:     4,
-		Warmup:      0,
-		Rate:        200, // 200 rps means 5ms period
-	}
-	b, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := b.Run(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+			cfg := Config{
+				URL:           srv.URL,
+				Method:        "GET",
+				Duration:      3 * time.Second,
+				Connections:   4,
+				Workers:       4,
+				Warmup:        0,
+				Rate:          200, // 200 rps means 5ms period
+				SchedulerWait: wait,
+			}
+			b, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := b.Run(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wait == SchedulerWaitSpin && result.SchedulerWait != SchedulerWaitSpin {
+				t.Fatalf("forced spin ran %q (%s)", result.SchedulerWait, result.SchedulerWaitReason)
+			}
 
-	// With coordinated-omission correction, p99 must reflect the queueing
-	// delay during the stall (≥100ms). Without correction, the worker
-	// would only sample post-stall fast responses and report tiny p99.
-	if result.Latency.P99 < 50*time.Millisecond {
-		t.Errorf("expected P99 >= 50ms (coordinated-omission correction), got %v", result.Latency.P99)
+			// With coordinated-omission correction, p99 must reflect the queueing
+			// delay during the stall (≥100ms). Without correction, the worker
+			// would only sample post-stall fast responses and report tiny p99.
+			if result.Latency.P99 < 50*time.Millisecond {
+				t.Errorf("expected P99 >= 50ms (coordinated-omission correction), got %v", result.Latency.P99)
+			}
+		})
 	}
 }
 
-// TestRatedModeEmitsHistogramOnEmpty makes sure that a rated-mode run with
-// no successful requests still flips Mode/RatedMode but reports an empty
-// histogram (rather than panicking).
 func TestRatedModeNoServerStillCleansUp(t *testing.T) {
 	// Listener that accepts but never reads or writes — every request
 	// will hang. We rely on Run's runCancel timeout to unwind.

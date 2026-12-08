@@ -2,6 +2,7 @@ package loadgen
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 
@@ -77,65 +78,69 @@ func tickIndex(in, start time.Time, period time.Duration) (int, bool) {
 // same set the k=1 path emits: every tick below the lowest tick any shard has
 // not reached is present exactly once, and every slot lies on the schedule.
 func TestShardedSchedulerSameSchedule(t *testing.T) {
-	rate := 300321.0
-	period := time.Duration(float64(time.Second) / rate)
-	for _, k := range []int{1, 2, 4, 7} {
-		b := &Benchmarker{config: Config{Rate: rate}}
-		b.running.Store(true)
-		ctx, cancel := context.WithCancel(context.Background())
-		slots := make(chan time.Time, 1<<18)
-		done := make(chan struct{})
-		start := time.Now()
-		go b.rateSchedulerShards(ctx, start, slots, done, k)
-		time.Sleep(300 * time.Millisecond)
-		b.running.Store(false)
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("k=%d: scheduler did not return", k)
-		}
-		got := drain(t, slots)
-		if len(got) < 10000 {
-			t.Fatalf("k=%d: only %d slots in 300ms at %v/s", k, len(got), rate)
-		}
-		seen := make(map[int]int, len(got))
-		perShard := make([][]int, k)
-		maxN := 0
-		for _, in := range got {
-			n, exact := tickIndex(in, start, period)
-			if !exact || n < 1 {
-				t.Fatalf("k=%d: slot %v is not start + n*period (n=%d)", k, in.Sub(start), n)
-			}
-			seen[n]++
-			if seen[n] > 1 {
-				t.Fatalf("k=%d: tick %d emitted twice", k, n)
-			}
-			perShard[(n-1)%k] = append(perShard[(n-1)%k], n)
-			if n > maxN {
-				maxN = n
-			}
-		}
-		// each shard's own sequence has no gap: ticks j+1, j+1+k, ... in order
-		for j, seq := range perShard {
-			for i, n := range seq {
-				if want := j + 1 + i*k; n != want {
-					t.Fatalf("k=%d shard %d: element %d is tick %d, want %d (a tick was skipped)", k, j, i, n, want)
+	for _, precise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("precise=%v", precise), func(t *testing.T) {
+			rate := 300321.0
+			period := time.Duration(float64(time.Second) / rate)
+			for _, k := range []int{1, 2, 4, 7} {
+				b := &Benchmarker{config: Config{Rate: rate}}
+				b.running.Store(true)
+				ctx, cancel := context.WithCancel(context.Background())
+				slots := make(chan time.Time, 1<<18)
+				done := make(chan struct{})
+				start := time.Now()
+				go b.rateSchedulerShards(ctx, start, slots, done, k, precise)
+				time.Sleep(300 * time.Millisecond)
+				b.running.Store(false)
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("k=%d: scheduler did not return", k)
+				}
+				got := drain(t, slots)
+				if len(got) < 10000 {
+					t.Fatalf("k=%d: only %d slots in 300ms at %v/s", k, len(got), rate)
+				}
+				seen := make(map[int]int, len(got))
+				perShard := make([][]int, k)
+				maxN := 0
+				for _, in := range got {
+					n, exact := tickIndex(in, start, period)
+					if !exact || n < 1 {
+						t.Fatalf("k=%d: slot %v is not start + n*period (n=%d)", k, in.Sub(start), n)
+					}
+					seen[n]++
+					if seen[n] > 1 {
+						t.Fatalf("k=%d: tick %d emitted twice", k, n)
+					}
+					perShard[(n-1)%k] = append(perShard[(n-1)%k], n)
+					if n > maxN {
+						maxN = n
+					}
+				}
+				// each shard's own sequence has no gap: ticks j+1, j+1+k, ... in order
+				for j, seq := range perShard {
+					for i, n := range seq {
+						if want := j + 1 + i*k; n != want {
+							t.Fatalf("k=%d shard %d: element %d is tick %d, want %d (a tick was skipped)", k, j, i, n, want)
+						}
+					}
+				}
+				// across shards the union is gapless up to the shortest shard's last tick
+				low := maxN
+				for _, seq := range perShard {
+					if len(seq) > 0 && seq[len(seq)-1] < low {
+						low = seq[len(seq)-1]
+					}
+				}
+				for n := 1; n <= low; n++ {
+					if seen[n] != 1 {
+						t.Fatalf("k=%d: tick %d missing below %d", k, n, low)
+					}
 				}
 			}
-		}
-		// across shards the union is gapless up to the shortest shard's last tick
-		low := maxN
-		for _, seq := range perShard {
-			if len(seq) > 0 && seq[len(seq)-1] < low {
-				low = seq[len(seq)-1]
-			}
-		}
-		for n := 1; n <= low; n++ {
-			if seen[n] != 1 {
-				t.Fatalf("k=%d: tick %d missing below %d", k, n, low)
-			}
-		}
+		})
 	}
 }
 
@@ -143,44 +148,48 @@ func TestShardedSchedulerSameSchedule(t *testing.T) {
 // intended time (no slot is skipped). The schedule starts 100 ms in the past, so
 // every shard is late from its first tick; ticks 1..500 must all arrive, once.
 func TestShardedSchedulerKeepsLateSlots(t *testing.T) {
-	for _, k := range []int{1, 3} {
-		b := &Benchmarker{config: Config{Rate: 5000}}
-		b.running.Store(true)
-		ctx, cancel := context.WithCancel(context.Background())
-		slots := make(chan time.Time, 1<<14)
-		done := make(chan struct{})
-		start := time.Now().Add(-100 * time.Millisecond)
-		period := time.Duration(float64(time.Second) / 5000)
-		go b.rateSchedulerShards(ctx, start, slots, done, k)
-		seen := map[int]bool{}
-		deadline := time.After(2 * time.Second)
-		have := 0 // ticks 1..500 seen so far
-		for have < 500 {
-			select {
-			case in := <-slots:
-				n, exact := tickIndex(in, start, period)
-				if !exact || n < 1 {
-					t.Fatalf("k=%d: slot not on the schedule: %v", k, in.Sub(start))
+	for _, precise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("precise=%v", precise), func(t *testing.T) {
+			for _, k := range []int{1, 3} {
+				b := &Benchmarker{config: Config{Rate: 5000}}
+				b.running.Store(true)
+				ctx, cancel := context.WithCancel(context.Background())
+				slots := make(chan time.Time, 1<<14)
+				done := make(chan struct{})
+				start := time.Now().Add(-100 * time.Millisecond)
+				period := time.Duration(float64(time.Second) / 5000)
+				go b.rateSchedulerShards(ctx, start, slots, done, k, precise)
+				seen := map[int]bool{}
+				deadline := time.After(2 * time.Second)
+				have := 0 // ticks 1..500 seen so far
+				for have < 500 {
+					select {
+					case in := <-slots:
+						n, exact := tickIndex(in, start, period)
+						if !exact || n < 1 {
+							t.Fatalf("k=%d: slot not on the schedule: %v", k, in.Sub(start))
+						}
+						if seen[n] {
+							t.Fatalf("k=%d: tick %d twice", k, n)
+						}
+						seen[n] = true
+						if n <= 500 {
+							have++
+						}
+					case <-deadline:
+						t.Fatalf("k=%d: only %d of the first 500 late ticks arrived", k, have)
+					}
 				}
-				if seen[n] {
-					t.Fatalf("k=%d: tick %d twice", k, n)
+				for n := 1; n <= 500; n++ {
+					if !seen[n] {
+						t.Fatalf("k=%d: late tick %d was skipped", k, n)
+					}
 				}
-				seen[n] = true
-				if n <= 500 {
-					have++
-				}
-			case <-deadline:
-				t.Fatalf("k=%d: only %d of the first 500 late ticks arrived", k, have)
+				b.running.Store(false)
+				cancel()
+				<-done
 			}
-		}
-		for n := 1; n <= 500; n++ {
-			if !seen[n] {
-				t.Fatalf("k=%d: late tick %d was skipped", k, n)
-			}
-		}
-		b.running.Store(false)
-		cancel()
-		<-done
+		})
 	}
 }
 
@@ -188,23 +197,34 @@ func TestShardedSchedulerKeepsLateSlots(t *testing.T) {
 // the context is cancelled, and the channel is then closed. Covers the legacy
 // path's neighbour k=1 as well.
 func TestShardedSchedulerStopsOnCancel(t *testing.T) {
-	for _, k := range []int{1, 4} {
-		b := &Benchmarker{config: Config{Rate: 100000}}
-		b.running.Store(true)
-		ctx, cancel := context.WithCancel(context.Background())
-		slots := make(chan time.Time, 1) // nobody reads: every shard blocks on the send
-		done := make(chan struct{})
-		go b.rateSchedulerShards(ctx, time.Now(), slots, done, k)
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("k=%d: scheduler did not stop after cancel", k)
-		}
-		if n := len(drain(t, slots)); n != 1 {
-			t.Errorf("k=%d: %d slots left in a channel of capacity 1 that was full, want 1", k, n)
-		}
+	for _, precise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("precise=%v", precise), func(t *testing.T) {
+			for _, k := range []int{1, 4} {
+				b := &Benchmarker{config: Config{Rate: 100000}}
+				b.running.Store(true)
+				ctx, cancel := context.WithCancel(context.Background())
+				slots := make(chan time.Time, 1) // nobody reads: every shard blocks on the send
+				done := make(chan struct{})
+				go b.rateSchedulerShards(ctx, time.Now(), slots, done, k, precise)
+				// Cancel once the channel is full (the shards are then blocked
+				// on the send), not after a fixed sleep.
+				for deadline := time.Now().Add(5 * time.Second); len(slots) < cap(slots); {
+					if time.Now().After(deadline) {
+						t.Fatalf("k=%d: the scheduler sent nothing in 5s", k)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("k=%d: scheduler did not stop after cancel", k)
+				}
+				if n := len(drain(t, slots)); n != 1 {
+					t.Errorf("k=%d: %d slots left in a channel of capacity 1 that was full, want 1", k, n)
+				}
+			}
+		})
 	}
 }
 

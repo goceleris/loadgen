@@ -54,6 +54,16 @@ jobs:
       # under -race on a hosted runner; 300 s leaves room for a slow one.
       - name: Run tests
         run: go test -race -count=1 -timeout 300s -v ./...
+      # TestShardedSchedulerHoldsRate is an opt-in probe (LOADGEN_PROBES=1)
+      # that needs a build without the race detector, and it fails rather
+      # than skips when LOADGEN_PROBES=1 meets -race. TestSchedWaitLateness
+      # judges its timing bounds only without -race.
+      # TestRatedRunSocketServerSmallProcs runs its 10k/s case only without
+      # -race. All three run here (loadgen#102, #123).
+      - name: Scheduler rate probes (no -race)
+        env:
+          LOADGEN_PROBES: "1"
+        run: go test -count=1 -timeout 120s -v -run 'TestShardedSchedulerHoldsRate|TestSchedWaitLateness|TestRatedRunSocketServerSmallProcs' .
 
   # govulncheck reports a known vulnerability only when this code can reach
   # the vulnerable symbol, and exits non-zero (3) when it finds one. It runs

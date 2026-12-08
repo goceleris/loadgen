@@ -187,6 +187,21 @@ type Config struct {
 	// every value; only the number of goroutines that emit them changes.
 	SchedulerShards int
 
+	// SchedulerWait is the wait between ticks of a rated run (the CLI's
+	// -sched-wait): SchedulerWaitAuto or "" (the default), SchedulerWaitSpin
+	// or SchedulerWaitTimer. The spin is a timer, then a yielding clock poll
+	// for the last 1.5 ms, so a sub-millisecond wait is not rounded up to
+	// about 1 ms on Linux (loadgen#102); it costs 1.25-1.75 cores while the
+	// run is active. The timer is a timer alone. Auto is conservative: it
+	// spins only with one scheduler goroutine, at least 16 usable CPUs,
+	// GOMAXPROCS of at least 16 and a cgroup CPU quota of at least 16 (or
+	// none), and waits on the timer otherwise (the spin's tail was worse than
+	// the timer's on clients of up to 4 CPUs; 16 is a margin, not a measured
+	// boundary). Spin or timer force that wait on any client, a forced spin
+	// in every scheduler goroutine. The Result names the wait in
+	// SchedulerWait and why in SchedulerWaitReason.
+	SchedulerWait string
+
 	// Peer enables federation: the loadgen instance becomes the
 	// coordinator for a sidecar instance running at this host:port. Both
 	// instances run identical workloads against the target; at end-of-run
@@ -296,6 +311,11 @@ func (c Config) Validate() error {
 	if c.SchedulerShards < 0 {
 		return errors.New("loadgen: SchedulerShards must be non-negative")
 	}
+	switch c.SchedulerWait {
+	case "", SchedulerWaitAuto, SchedulerWaitSpin, SchedulerWaitTimer:
+	default:
+		return fmt.Errorf("loadgen: SchedulerWait %q: want %q, %q or %q", c.SchedulerWait, SchedulerWaitAuto, SchedulerWaitSpin, SchedulerWaitTimer)
+	}
 	usesH2Pool := c.HTTP2 || c.H2CUpgrade || (c.Mix != nil && (c.Mix.H2 > 0 || c.Mix.Upgrade > 0))
 	if !usesH2Pool && c.Connections < 1 {
 		return errors.New("loadgen: Connections must be >= 1")
@@ -404,7 +424,13 @@ type Benchmarker struct {
 	// schedulerShards is the number of scheduler goroutines of a rated run
 	// (0 in saturation mode); reported on Result.SchedulerShards.
 	schedulerShards int
-	wg              sync.WaitGroup
+
+	// schedulerWait and schedulerWaitReason are the rated run's wait between
+	// ticks (SchedulerWaitSpin or SchedulerWaitTimer) and why it was picked;
+	// reported on Result.SchedulerWait / SchedulerWaitReason.
+	schedulerWait       string
+	schedulerWaitReason string
+	wg                  sync.WaitGroup
 }
 
 // recordFatal stores the first fatal error and signals Run/warmup to stop
@@ -717,12 +743,14 @@ func (b *Benchmarker) Run(ctx context.Context) (*Result, error) {
 		}
 		slots = make(chan time.Time, bufLen)
 		schedDone = make(chan struct{})
-		b.schedulerShards = schedulerShards(b.config.Rate, b.config.SchedulerShards, runtime.GOMAXPROCS(0))
-		if b.schedulerShards == 1 {
-			go b.rateScheduler(runCtx, start, slots, schedDone)
-		} else {
-			go b.rateSchedulerShards(runCtx, start, slots, schedDone, b.schedulerShards)
+		procs := runtime.GOMAXPROCS(0)
+		b.schedulerShards = schedulerShards(b.config.Rate, b.config.SchedulerShards, procs)
+		precise, why := pickSchedWait(b.config.SchedulerWait, b.schedulerShards, procs, usableCPUs(), cgroupCPUQuota())
+		b.schedulerWait, b.schedulerWaitReason = SchedulerWaitTimer, why
+		if precise {
+			b.schedulerWait = SchedulerWaitSpin
 		}
+		go b.rateSchedulerShards(runCtx, start, slots, schedDone, b.schedulerShards, precise)
 	}
 
 	if !continuous {
@@ -932,65 +960,6 @@ func (b *Benchmarker) warmupHot(ctx context.Context, runCtx context.Context) {
 	}
 }
 
-// rateScheduler emits intended-dispatch timestamps at the configured Rate.
-// It closes slots when the run context is cancelled or when running flips
-// false, so ratedWorker goroutines can drop out cleanly.
-//
-// The scheduler does NOT skip past stalled wakeups — every slot is enqueued
-// even if it lands in the past. Workers see the original intended timestamp
-// and record latency relative to it. That's the coordinated-omission
-// correction: queueing time at the loadgen side becomes visible tail
-// latency, instead of being silently dropped because "the worker was busy."
-func (b *Benchmarker) rateScheduler(ctx context.Context, start time.Time, slots chan<- time.Time, done chan<- struct{}) {
-	defer close(done)
-	defer func() {
-		// Tell workers no more slots are coming. Channel is buffered, so
-		// any pending slots remain consumable until drained.
-		// Closing the channel here is racy with the ratedWorker send-side
-		// of nothing — only sender closes, by design.
-		// Use a recover to swallow a panic if a second close ever happens.
-		defer func() { _ = recover() }()
-		// We're the sole sender, so closing here is safe.
-		// (Caller does not also close.)
-		closeChanIfOpen(slots)
-	}()
-
-	period := time.Duration(float64(time.Second) / b.config.Rate)
-	if period <= 0 {
-		return
-	}
-
-	next := start.Add(period)
-	for b.running.Load() {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		now := time.Now()
-		if now.Before(next) {
-			t := time.NewTimer(next.Sub(now))
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-			}
-		}
-
-		// Enqueue the *intended* time, not the actual "now". If the buffer
-		// is full the server is far behind — block briefly so the
-		// schedule pressure shows up as latency at workers, then keep going.
-		select {
-		case <-ctx.Done():
-			return
-		case slots <- next:
-		}
-		next = next.Add(period)
-	}
-}
-
 // closeChanIfOpen closes a chan time.Time, swallowing the "already closed"
 // panic if the close races (the scheduler closes only after every sender has
 // returned, so this is just defence-in-depth).
@@ -1118,17 +1087,19 @@ func (b *Benchmarker) buildResult(elapsed time.Duration) *Result {
 	throughput := float64(bytesRead) / elapsed.Seconds()
 
 	res := &Result{
-		LoadgenVersion:  Version,
-		SchedulerShards: b.schedulerShards,
-		Requests:        reqs,
-		Errors:          errs,
-		Duration:        elapsed,
-		RequestsPerSec:  rps,
-		ThroughputBPS:   throughput,
-		Latency:         rec.Percentiles(),
-		DialRetries:     snapshotDialRetries(),
-		ConnectErrors:   snapshotConnectErrors(),
-		Warmup:          b.warmupStats,
+		LoadgenVersion:      Version,
+		SchedulerShards:     b.schedulerShards,
+		SchedulerWait:       b.schedulerWait,
+		SchedulerWaitReason: b.schedulerWaitReason,
+		Requests:            reqs,
+		Errors:              errs,
+		Duration:            elapsed,
+		RequestsPerSec:      rps,
+		ThroughputBPS:       throughput,
+		Latency:             rec.Percentiles(),
+		DialRetries:         snapshotDialRetries(),
+		ConnectErrors:       snapshotConnectErrors(),
+		Warmup:              b.warmupStats,
 	}
 	if a := h1CloseAborts(b.raw); a != nil {
 		res.CloseAborts = a.Load()
