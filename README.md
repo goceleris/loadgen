@@ -460,7 +460,7 @@ empty (`omitempty`).
 GitHub Releases ship platform tarballs that orchestrators can fetch directly:
 
 ```bash
-TAG=v1.4.15
+TAG=v1.4.16
 OS=linux
 ARCH=amd64
 curl -fsSL "https://github.com/goceleris/loadgen/releases/download/${TAG}/loadgen_${OS}_${ARCH}.tar.gz" \
